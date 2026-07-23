@@ -1,19 +1,17 @@
 [Unit]
-Description=notify — 悬浮通知弹窗服务
-Documentation=https://github.com/user/notify
-After=graphical-session.target
-PartOf=graphical-session.target
+Description=notify — 悬浮通知弹窗
+Documentation=https://github.com/YouCD/notify
+After=network.target user@1000.service
+Requires=user@1000.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/notify_rust --port=8080 --timeout=8 --theme=auto
+User=ycd
+ExecStart=/home/ycd/Data/软件/notify/notify --port=8080 --timeout=8 --theme=auto
 Restart=on-failure
 RestartSec=5
-
-# GUI 必需的变量
 Environment=DISPLAY=:0
-Environment=WAYLAND_DISPLAY=wayland-0
-Environment=GTK_THEME=default
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
