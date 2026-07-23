@@ -1,0 +1,19 @@
+[Unit]
+Description=notify — 悬浮通知弹窗服务
+Documentation=https://github.com/user/notify
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/notify_rust --port=8080 --timeout=8 --theme=auto
+Restart=on-failure
+RestartSec=5
+
+# GUI 必需的变量
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=GTK_THEME=default
+
+[Install]
+WantedBy=default.target
