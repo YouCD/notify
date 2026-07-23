@@ -2,6 +2,8 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 use javascriptcore::ValueExt;
 use webkit2gtk::WebViewExt;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Receiver;
 
@@ -28,16 +30,13 @@ const MARGIN: i32 = 20;
 
 pub fn run(rx: Receiver<Notification>, dismiss_secs: u64, theme: Theme) {
     gtk::init().unwrap();
-
     apply_global_css();
-
     glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
         while let Ok(notif) = rx.try_recv() {
             create_window(&notif.title, &notif.html, notif.est_h, dismiss_secs, theme);
         }
         glib::ControlFlow::Continue
     });
-
     gtk::main();
 }
 
@@ -52,9 +51,7 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
         Theme::Light => (false, "light"),
         Theme::Dark => (true, "dark"),
     };
-    let title_color = if is_dark { "#E6E0E9" } else { "#1C1B20" };
-
-    let init_h = est_h;
+    let init_h = (est_h + TITLE_BAR_H).clamp(MIN_H + TITLE_BAR_H, MAX_H + TITLE_BAR_H);
     let y = OFFSET.fetch_add(MAX_H + 20, Ordering::SeqCst);
 
     let win = gtk::Window::new(gtk::WindowType::Toplevel);
@@ -82,11 +79,11 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
     };
     win.move_(x_pos, y_pos);
 
+    // ======= 构建控件树 =======
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
     let title_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     title_bar.style_context().add_class("title-bar");
-
     let drag_win = win.clone();
     title_bar.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
     title_bar.connect_button_press_event(move |_, event| {
@@ -104,22 +101,19 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
     dot.set_margin_end(8);
     let title_lbl = gtk::Label::new(None);
     title_lbl.set_markup(&format!(
-        r##"<span weight="bold" size="medium" foreground="{}">{}</span>"##,
-        title_color, escape(title)
+        r##"<span weight="bold" size="medium">{}</span>"##,
+        escape(title)
     ));
     title_lbl.set_xalign(0.0);
     title_lbl.set_hexpand(true);
     title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
-    let theme_icon = if is_dark { "☀" } else { "☾" };
-    let theme_btn = gtk::Button::with_label(theme_icon);
+    let theme_btn = gtk::Button::with_label(if is_dark { "☀" } else { "☾" });
     theme_btn.style_context().add_class("theme-btn");
 
     let close_btn = gtk::Button::with_label("✕");
     close_btn.style_context().add_class("close-btn");
-    close_btn.connect_clicked(glib::clone!(@weak win => move |_| {
-        win.close();
-    }));
+    close_btn.connect_clicked(glib::clone!(@weak win => move |_| win.close()));
 
     title_bar.pack_start(&dot, false, false, 0);
     title_bar.pack_start(&title_lbl, true, true, 0);
@@ -137,39 +131,8 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
         let c = if is_dark { (0.11, 0.106, 0.125) } else { (1.0, 0.984, 1.0) };
         webview.set_background_color(&gdk::RGBA::new(c.0, c.1, c.2, 1.0));
     }
-    webview.load_html(html, Some("about:blank"));
     webview.set_vexpand(true);
     webview.set_hexpand(true);
-
-    let theme_wv = webview.clone();
-    theme_btn.connect_clicked(glib::clone!(@weak win => move |btn| {
-        let ctx = win.style_context();
-        let is_dark = ctx.has_class("dark");
-        if is_dark {
-            ctx.remove_class("dark");
-            ctx.add_class("light");
-            btn.set_label("☾");
-        } else {
-            ctx.remove_class("light");
-            ctx.add_class("dark");
-            btn.set_label("☀");
-        }
-        let _ = theme_wv.run_javascript(
-            r#"(function(){
-                var h=document.documentElement;
-                if(!h.classList.contains('light')&&!h.classList.contains('dark')){
-                    var d=window.matchMedia('(prefers-color-scheme: dark)').matches;
-                    h.classList.add(d?'light':'dark');
-                }else{
-                    h.classList.toggle('light');
-                    h.classList.toggle('dark');
-                }
-            })()"#,
-            None::<&gtk::gio::Cancellable>,
-            |_| {},
-        );
-    }));
-
     sw.add(&webview);
 
     let overlay = gtk::Overlay::new();
@@ -189,13 +152,7 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
     grip.connect_button_press_event(move |_, event| {
         if event.button() == 1 {
             let (rx, ry) = event.root();
-            grip_win.begin_resize_drag(
-                gdk::WindowEdge::SouthEast,
-                event.button() as i32,
-                rx as i32,
-                ry as i32,
-                event.time(),
-            );
+            grip_win.begin_resize_drag(gdk::WindowEdge::SouthEast, event.button() as i32, rx as i32, ry as i32, event.time());
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
@@ -205,26 +162,19 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
 
     vbox.pack_start(&title_bar, false, false, 0);
     vbox.pack_start(&overlay, true, true, 0);
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
     win.add(&vbox);
 
-    let dismiss: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-
+    // ======= 自动消失（enter/leave 事件） =======
+    let dismiss = Rc::new(RefCell::new(None::<glib::SourceId>));
     if dismiss_secs > 0 {
         let d_enter = Rc::downgrade(&dismiss);
         win.add_events(gdk::EventMask::ENTER_NOTIFY_MASK);
         win.connect_enter_notify_event(move |_, _| {
             if let Some(d) = d_enter.upgrade() {
-                if let Some(id) = d.borrow_mut().take() {
-                    id.remove();
-                }
+                if let Some(id) = d.borrow_mut().take() { id.remove(); }
             }
             glib::Propagation::Proceed
         });
-
         let d_leave = dismiss.clone();
         let w_leave = win.clone();
         win.add_events(gdk::EventMask::LEAVE_NOTIFY_MASK);
@@ -232,35 +182,23 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
             let w = w_leave.clone();
             let id = glib::timeout_add_local(
                 std::time::Duration::from_secs(dismiss_secs),
-                move || {
-                    w.close();
-                    glib::ControlFlow::Break
-                },
+                move || { w.close(); glib::ControlFlow::Break },
             );
             *d_leave.borrow_mut() = Some(id);
             glib::Propagation::Proceed
         });
     }
 
-    vbox.show_all();
-
-    let d_js = if dismiss_secs > 0 { Some(dismiss.clone()) } else { None };
-    let d_js2 = d_js.clone();
-    let w_show = win.clone();
-    let w_show2 = w_show.clone();
+    // ======= 高度调整回调（在 load_html 之前连接） =======
+    let d_js2 = if dismiss_secs > 0 { Some(dismiss.clone()) } else { None };
+    let w_show2 = win.clone();
     webview.connect_load_changed(glib::clone!(@weak webview, @strong d_js2, @strong w_show2 => move |_, event| {
-        if event != webkit2gtk::LoadEvent::Finished {
-            return;
-        }
+        if event != webkit2gtk::LoadEvent::Finished { return; }
         webview.run_javascript(
             "document.body.scrollHeight",
             None::<&gtk::gio::Cancellable>,
             glib::clone!(@strong d_js2, @strong w_show2 => move |result| {
-                let h = result
-                    .ok()
-                    .and_then(|r| r.js_value())
-                    .map(|v| v.to_int32())
-                    .unwrap_or(0)
+                let h = result.ok().and_then(|r| r.js_value()).map(|v| v.to_int32()).unwrap_or(0)
                     .clamp(MIN_H as i32, MAX_H as i32);
                 let total_h = h + TITLE_BAR_H;
                 w_show2.set_default_size(W, total_h);
@@ -269,15 +207,41 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
                     let w = w_show2.clone();
                     let id = glib::timeout_add_local(
                         std::time::Duration::from_secs(dismiss_secs),
-                        move || {
-                            w.close();
-                            glib::ControlFlow::Break
-                        },
+                        move || { w.close(); glib::ControlFlow::Break },
                     );
                     *d.borrow_mut() = Some(id);
                 }
-                w_show2.show_all();
             }),
+        );
+    }));
+
+    // ======= 显示窗口 + 加载内容 =======
+    vbox.show_all();
+    win.present();
+    webview.load_html(html, Some("about:blank"));
+
+    // ======= 主题切换回调 =======
+    let theme_wv = webview.clone();
+    theme_btn.connect_clicked(glib::clone!(@weak win => move |btn| {
+        let ctx = win.style_context();
+        let is_dark = ctx.has_class("dark");
+        if is_dark {
+            ctx.remove_class("dark"); ctx.add_class("light"); btn.set_label("☾");
+        } else {
+            ctx.remove_class("light"); ctx.add_class("dark"); btn.set_label("☀");
+        }
+        let _ = theme_wv.run_javascript(
+            r#"(function(){
+                var h=document.documentElement;
+                if(!h.classList.contains('light')&&!h.classList.contains('dark')){
+                    var d=window.matchMedia('(prefers-color-scheme: dark)').matches;
+                    h.classList.add(d?'light':'dark');
+                }else{
+                    h.classList.toggle('light'); h.classList.toggle('dark');
+                }
+            })()"#,
+            None::<&gtk::gio::Cancellable>,
+            |_| {},
         );
     }));
 }
@@ -311,6 +275,9 @@ fn apply_global_css() {
 }
 .light .title-bar { background-color: #F3EDF7; }
 .dark .title-bar { background-color: #2B2930; }
+
+.light .title-bar label { color: #1C1B20; }
+.dark .title-bar label { color: #E6E0E9; }
 
 button.close-btn {
     border: none;
@@ -356,9 +323,7 @@ button.theme-btn {
 .light .content-area { background-color: #FFFBFF; }
 .dark .content-area { background-color: #1C1B20; }
 
-.resize-grip {
-    font-size: 12px;
-}
+.resize-grip { font-size: 12px; }
 .light .resize-grip { color: #C7C0D0; }
 .dark .resize-grip { color: #49454F; }
 .light .resize-grip:hover {
