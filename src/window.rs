@@ -30,6 +30,7 @@ const MARGIN: i32 = 20;
 
 pub fn run(rx: Receiver<Notification>, dismiss_secs: u64, theme: Theme) {
     gtk::init().unwrap();
+    glib::set_prgname(Some("Notify"));
     apply_global_css();
     glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
         while let Ok(notif) = rx.try_recv() {
@@ -189,35 +190,45 @@ fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: 
         });
     }
 
-    // ======= 高度调整回调（在 load_html 之前连接） =======
+    // ======= 加载完成回调：HTML 解析后显示窗口（高度用推算的 est_h），二次测量微调 =======
     let d_js2 = if dismiss_secs > 0 { Some(dismiss.clone()) } else { None };
     let w_show2 = win.clone();
-    webview.connect_load_changed(glib::clone!(@weak webview, @strong d_js2, @strong w_show2 => move |_, event| {
+    webview.connect_load_changed(glib::clone!(@weak webview, @strong d_js2, @strong w_show2, @strong est_h => move |_, event| {
         if event != webkit2gtk::LoadEvent::Finished { return; }
-        webview.run_javascript(
-            "document.body.scrollHeight",
-            None::<&gtk::gio::Cancellable>,
-            glib::clone!(@strong d_js2, @strong w_show2 => move |result| {
-                let h = result.ok().and_then(|r| r.js_value()).map(|v| v.to_int32()).unwrap_or(0)
-                    .clamp(MIN_H as i32, MAX_H as i32);
-                let total_h = h + TITLE_BAR_H;
-                w_show2.set_default_size(W, total_h);
-                w_show2.resize(W, total_h);
-                if let Some(ref d) = d_js2 {
-                    let w = w_show2.clone();
-                    let id = glib::timeout_add_local(
-                        std::time::Duration::from_secs(dismiss_secs),
-                        move || { w.close(); glib::ControlFlow::Break },
-                    );
-                    *d.borrow_mut() = Some(id);
-                }
-            }),
-        );
+        let _ = est_h;  // 推算高度已在 create_window 里用于 set_default_size
+        w_show2.show_all();  // HTML 已解析，显示窗口（高度 = est_h + TITLE_BAR_H）
+
+        if let Some(ref d) = d_js2 {
+            let w = w_show2.clone();
+            let id = glib::timeout_add_local(
+                std::time::Duration::from_secs(dismiss_secs),
+                move || { w.close(); glib::ControlFlow::Break },
+            );
+            *d.borrow_mut() = Some(id);
+        }
+
+        // 窗口显示后二次测量精确高度微调（此时 WebKit 布局准确）
+        let w_measure = w_show2.clone();
+        let wv_measure = webview.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+            wv_measure.run_javascript(
+                "document.body.scrollHeight",
+                None::<&gtk::gio::Cancellable>,
+                glib::clone!(@strong w_measure => move |result| {
+                    let h2 = result.ok().and_then(|r| r.js_value())
+                        .map(|v| v.to_int32()).unwrap_or(0)
+                        .clamp(MIN_H as i32, MAX_H as i32);
+                    let total2 = h2 + TITLE_BAR_H;
+                    w_measure.set_default_size(W, total2);
+                    w_measure.resize(W, total2);
+                }),
+            );
+            glib::ControlFlow::Break
+        });
     }));
 
-    // ======= 显示窗口 + 加载内容 =======
+    // ======= HTML 解析完成后窗口才显示（先加载后显示，避免空窗口） =======
     vbox.show_all();
-    win.present();
     webview.load_html(html, Some("about:blank"));
 
     // ======= 主题切换回调 =======
