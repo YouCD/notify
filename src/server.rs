@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::mpsc::Sender;
 use tiny_http::{Header, Response, Server};
 
-use crate::markdown;
+use crate::estimate;
 use crate::window::{Notification, Theme};
 
 #[derive(Deserialize)]
@@ -17,7 +17,7 @@ struct Res {
     message: String,
 }
 
-pub fn start(tx: Sender<Notification>, port: u16, theme: Theme) {
+pub fn start(tx: Sender<Notification>, port: u16, _theme: Theme) {
     let addr = format!("0.0.0.0:{}", port);
     let server = match Server::http(&addr) {
         Ok(s) => s,
@@ -53,14 +53,20 @@ pub fn start(tx: Sender<Notification>, port: u16, theme: Theme) {
                         json(400, -1, "content is required")
                     }
                     Ok(req) => {
-                        let (_, html, est_h) = markdown::render(&req.content, theme);
+                        // 不再渲染 HTML：源文本直接交给 zorite-markdown，
+                        // 这里只做标题提取与高度估算
+                        let est_h = estimate::estimate_height(&req.content);
                         let title = req
                             .title
                             .clone()
                             .or_else(|| extract_title(&req.content))
                             .unwrap_or_else(|| "通知".to_string());
 
-                        let _ = tx.send(Notification { title, html, est_h });
+                        let _ = tx.send(Notification {
+                            title,
+                            source: req.content,
+                            est_h,
+                        });
                         json(200, 0, "ok")
                     }
                     Err(e) => json(400, -1, &format!("invalid json: {}", e)),

@@ -1,15 +1,22 @@
-use gtk::prelude::*;
-use gtk::{gdk, glib};
-use javascriptcore::ValueExt;
-use webkit2gtk::WebViewExt;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, Ordering};
+//! gpui 通知窗口：LayerShell overlay + zorite-markdown 原生渲染
+//!
+//! 替代原 GTK3 + WebKit2GTK 实现：无 WebView、无 CSS，
+//! Markdown 由 zorite-markdown 直接渲染为 gpui 元素。
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::*;
+use gpui_platform::application;
+use zorite_markdown::{MarkdownStyle, MarkdownView};
+
+use crate::highlight;
 
 pub struct Notification {
     pub title: String,
-    pub html: String,
+    pub source: String,
     pub est_h: i32,
 }
 
@@ -20,334 +27,243 @@ pub enum Theme {
     Dark,
 }
 
-static OFFSET: AtomicI32 = AtomicI32::new(80);
+const W: f32 = 420.0;
+const MIN_H: f32 = 120.0;
+const MAX_H: f32 = 700.0;
+const TITLE_BAR_H: f32 = 44.0;
 
-const W: i32 = 420;
-const MIN_H: i32 = 120;
-const MAX_H: i32 = 700;
-const TITLE_BAR_H: i32 = 44;
-const MARGIN: i32 = 20;
-
-pub fn run(rx: Receiver<Notification>, dismiss_secs: u64, theme: Theme) {
-    gtk::init().unwrap();
-    glib::set_prgname(Some("Notify"));
-    apply_global_css();
-    glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
-        while let Ok(notif) = rx.try_recv() {
-            create_window(&notif.title, &notif.html, notif.est_h, dismiss_secs, theme);
-        }
-        glib::ControlFlow::Continue
-    });
-    gtk::main();
-}
-
-fn create_window(title: &str, html: &str, est_h: i32, dismiss_secs: u64, theme: Theme) {
-    let (is_dark, theme_class) = match theme {
-        Theme::Auto => {
-            let d = gtk::Settings::default()
-                .map(|s| s.is_gtk_application_prefer_dark_theme())
-                .unwrap_or(false);
-            (d, if d { "dark" } else { "light" })
-        }
-        Theme::Light => (false, "light"),
-        Theme::Dark => (true, "dark"),
-    };
-    let init_h = (est_h + TITLE_BAR_H).clamp(MIN_H + TITLE_BAR_H, MAX_H + TITLE_BAR_H);
-    let y = OFFSET.fetch_add(MAX_H + 20, Ordering::SeqCst);
-
-    let win = gtk::Window::new(gtk::WindowType::Toplevel);
-    win.set_decorated(false);
-    win.set_type_hint(gdk::WindowTypeHint::Notification);
-    win.set_keep_above(true);
-    win.set_default_size(W, init_h);
-    win.set_resizable(true);
-    win.set_title(title);
-    win.style_context().add_class("notify-win");
-    win.style_context().add_class(theme_class);
-
-    let (x_pos, y_pos) = if let Some(display) = gdk::Display::default() {
-        if let Some(monitor) = display.primary_monitor() {
-            let geo = monitor.geometry();
-            let x = geo.width() - W - MARGIN;
-            let max_y = geo.height() - MIN_H - 40;
-            let y = if y > max_y { 80 } else { y };
-            (x, y)
-        } else {
-            (MARGIN, 80)
-        }
-    } else {
-        (MARGIN, 80)
-    };
-    win.move_(x_pos, y_pos);
-
-    // ======= 构建控件树 =======
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
-
-    let title_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    title_bar.style_context().add_class("title-bar");
-    let drag_win = win.clone();
-    title_bar.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
-    title_bar.connect_button_press_event(move |_, event| {
-        if event.button() == 1 {
-            let (rx, ry) = event.root();
-            drag_win.begin_move_drag(event.button() as i32, rx as i32, ry as i32, event.time());
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-
-    let dot = gtk::Label::new(None);
-    dot.set_markup(r##"<span foreground="#6750A4" size="small">●</span>"##);
-    dot.set_margin_end(8);
-    let title_lbl = gtk::Label::new(None);
-    title_lbl.set_markup(&format!(
-        r##"<span weight="bold" size="medium">{}</span>"##,
-        escape(title)
-    ));
-    title_lbl.set_xalign(0.0);
-    title_lbl.set_hexpand(true);
-    title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-
-    let theme_btn = gtk::Button::with_label(if is_dark { "☀" } else { "☾" });
-    theme_btn.style_context().add_class("theme-btn");
-
-    let close_btn = gtk::Button::with_label("✕");
-    close_btn.style_context().add_class("close-btn");
-    close_btn.connect_clicked(glib::clone!(@weak win => move |_| win.close()));
-
-    title_bar.pack_start(&dot, false, false, 0);
-    title_bar.pack_start(&title_lbl, true, true, 0);
-    title_bar.pack_end(&close_btn, false, false, 0);
-    title_bar.pack_end(&theme_btn, false, false, 0);
-
-    let sw = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .build();
-    sw.style_context().add_class("content-area");
-
-    let webview = webkit2gtk::WebView::new();
-    {
-        let c = if is_dark { (0.11, 0.106, 0.125) } else { (1.0, 0.984, 1.0) };
-        webview.set_background_color(&gdk::RGBA::new(c.0, c.1, c.2, 1.0));
-    }
-    webview.set_vexpand(true);
-    webview.set_hexpand(true);
-    sw.add(&webview);
-
-    let overlay = gtk::Overlay::new();
-    overlay.add(&sw);
-    overlay.style_context().add_class("content-area");
-
-    let grip = gtk::EventBox::new();
-    grip.set_halign(gtk::Align::End);
-    grip.set_valign(gtk::Align::End);
-    grip.set_size_request(24, 24);
-    grip.style_context().add_class("resize-grip");
-    let grip_label = gtk::Label::new(Some("⤡"));
-    grip_label.set_margin_end(2);
-    grip_label.set_margin_bottom(1);
-    grip.add(&grip_label);
-    let grip_win = win.clone();
-    grip.connect_button_press_event(move |_, event| {
-        if event.button() == 1 {
-            let (rx, ry) = event.root();
-            grip_win.begin_resize_drag(gdk::WindowEdge::SouthEast, event.button() as i32, rx as i32, ry as i32, event.time());
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    overlay.add_overlay(&grip);
-
-    vbox.pack_start(&title_bar, false, false, 0);
-    vbox.pack_start(&overlay, true, true, 0);
-    win.add(&vbox);
-
-    // ======= 自动消失（enter/leave 事件） =======
-    let dismiss = Rc::new(RefCell::new(None::<glib::SourceId>));
-    if dismiss_secs > 0 {
-        let d_enter = Rc::downgrade(&dismiss);
-        win.add_events(gdk::EventMask::ENTER_NOTIFY_MASK);
-        win.connect_enter_notify_event(move |_, _| {
-            if let Some(d) = d_enter.upgrade() {
-                if let Some(id) = d.borrow_mut().take() { id.remove(); }
-            }
-            glib::Propagation::Proceed
-        });
-        let d_leave = dismiss.clone();
-        let w_leave = win.clone();
-        win.add_events(gdk::EventMask::LEAVE_NOTIFY_MASK);
-        win.connect_leave_notify_event(move |_, _| {
-            let w = w_leave.clone();
-            let id = glib::timeout_add_local(
-                std::time::Duration::from_secs(dismiss_secs),
-                move || { w.close(); glib::ControlFlow::Break },
-            );
-            *d_leave.borrow_mut() = Some(id);
-            glib::Propagation::Proceed
-        });
-    }
-
-    // ======= 加载完成回调：HTML 解析后显示窗口（高度用推算的 est_h），二次测量微调 =======
-    let d_js2 = if dismiss_secs > 0 { Some(dismiss.clone()) } else { None };
-    let w_show2 = win.clone();
-    webview.connect_load_changed(glib::clone!(@weak webview, @strong d_js2, @strong w_show2, @strong est_h => move |_, event| {
-        if event != webkit2gtk::LoadEvent::Finished { return; }
-        let _ = est_h;  // 推算高度已在 create_window 里用于 set_default_size
-        w_show2.show_all();  // HTML 已解析，显示窗口（高度 = est_h + TITLE_BAR_H）
-
-        if let Some(ref d) = d_js2 {
-            let w = w_show2.clone();
-            let id = glib::timeout_add_local(
-                std::time::Duration::from_secs(dismiss_secs),
-                move || { w.close(); glib::ControlFlow::Break },
-            );
-            *d.borrow_mut() = Some(id);
-        }
-
-        // 窗口显示后二次测量精确高度微调（此时 WebKit 布局准确）
-        let w_measure = w_show2.clone();
-        let wv_measure = webview.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
-            wv_measure.run_javascript(
-                "document.body.scrollHeight",
-                None::<&gtk::gio::Cancellable>,
-                glib::clone!(@strong w_measure => move |result| {
-                    let h2 = result.ok().and_then(|r| r.js_value())
-                        .map(|v| v.to_int32()).unwrap_or(0)
-                        .clamp(MIN_H as i32, MAX_H as i32);
-                    let total2 = h2 + TITLE_BAR_H;
-                    w_measure.set_default_size(W, total2);
-                    w_measure.resize(W, total2);
-                }),
-            );
-            glib::ControlFlow::Break
-        });
-    }));
-
-    // ======= HTML 解析完成后窗口才显示（先加载后显示，避免空窗口） =======
-    vbox.show_all();
-    webview.load_html(html, Some("about:blank"));
-
-    // ======= 主题切换回调 =======
-    let theme_wv = webview.clone();
-    theme_btn.connect_clicked(glib::clone!(@weak win => move |btn| {
-        let ctx = win.style_context();
-        let is_dark = ctx.has_class("dark");
-        if is_dark {
-            ctx.remove_class("dark"); ctx.add_class("light"); btn.set_label("☾");
-        } else {
-            ctx.remove_class("light"); ctx.add_class("dark"); btn.set_label("☀");
-        }
-        let _ = theme_wv.run_javascript(
-            r#"(function(){
-                var h=document.documentElement;
-                if(!h.classList.contains('light')&&!h.classList.contains('dark')){
-                    var d=window.matchMedia('(prefers-color-scheme: dark)').matches;
-                    h.classList.add(d?'light':'dark');
-                }else{
-                    h.classList.toggle('light'); h.classList.toggle('dark');
+/// 启动 gpui 应用并轮询通知通道
+pub fn run(rx: Receiver<Notification>, timeout_secs: u64, theme: Theme) {
+    application().run(move |cx: &mut App| {
+        cx.spawn(async move |cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(n) => {
+                        cx.update(|cx| open_notification(cx, n, timeout_secs, theme));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(_) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                    }
                 }
-            })()"#,
-            None::<&gtk::gio::Cancellable>,
-            |_| {},
-        );
-    }));
+            }
+        })
+        .detach();
+    });
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
+fn open_notification(cx: &mut App, n: Notification, timeout_secs: u64, theme: Theme) {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let idx = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dark = theme == Theme::Dark;
+
+    let h = (n.est_h as f32 + TITLE_BAR_H).clamp(MIN_H + TITLE_BAR_H, MAX_H + TITLE_BAR_H);
+
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(W), px(h)),
+            ))),
+            // LayerShell overlay：平铺合成器（niri/sway 等）上的通知窗口正解；
+            // PopUp 会被平铺合成器当成普通窗口平铺
+            kind: WindowKind::LayerShell(layer_shell::LayerShellOptions {
+                namespace: "notify".into(),
+                layer: layer_shell::Layer::Overlay,
+                anchor: layer_shell::Anchor::TOP | layer_shell::Anchor::RIGHT,
+                // CSS 顺序: top, right, bottom, left；多条通知轻微错开
+                margin: Some((
+                    px(80.0 + (idx as f32 % 4.0) * 24.0),
+                    px(20.0),
+                    px(0.0),
+                    px(0.0),
+                )),
+                ..Default::default()
+            }),
+            window_decorations: Some(WindowDecorations::Client),
+            // 圆角窗口：背景透明，由根 div 的 rounded 决定可见区域
+            window_background: WindowBackgroundAppearance::Transparent,
+            is_resizable: true,
+            show: true,
+            app_id: Some("notify".into()),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Notify".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let entity = cx.new(|_| {
+                NotifyWindow::new(
+                    idx,
+                    n.title.clone(),
+                    n.source.clone(),
+                    dark,
+                    timeout_secs,
+                )
+            });
+
+            // 自动消失监视器：悬停暂停（dismiss_at = None），离开恢复计时
+            if timeout_secs > 0 {
+                let wh = window.window_handle();
+                let weak = entity.downgrade();
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await;
+                        let stop = cx.update(|cx| {
+                            let dismiss_at = match weak.update(cx, |this, _| this.dismiss_at) {
+                                Ok(d) => d,
+                                Err(_) => return true, // 视图已销毁
+                            };
+                            let Some(d) = dismiss_at else { return false };
+                            if Instant::now() < d {
+                                return false;
+                            }
+                            // 注：悬停暂停需要可靠的指针事件；layer-shell 后端上
+                            // mouse_position 恒为 (0,0)，暂不启用，到点直接关闭
+                            wh.update(cx, |_, window, _| window.remove_window())
+                                .is_ok()
+                        });
+                        if stop {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+
+            entity
+        },
+    )
+    .detach_and_log_err(cx);
 }
 
-fn apply_global_css() {
-    let css = r#"
-.notify-win { border-radius: 16px; }
-
-.notify-win.light {
-    border: 1px solid #C7C0D0;
-    background-color: #FFFBFF;
-}
-.notify-win.dark {
-    border: 1px solid #49454F;
-    background-color: #1C1B20;
+struct NotifyWindow {
+    id: usize,
+    dark: bool,
+    title: SharedString,
+    source: SharedString,
+    /// Some(t) = 到点关闭；None = 不自动消失
+    dismiss_at: Option<Instant>,
 }
 
-.title-bar {
-    padding: 8px 16px;
-    min-height: 28px;
-    border-top-left-radius: 16px;
-    border-top-right-radius: 16px;
-}
-.light .title-bar { background-color: #F3EDF7; }
-.dark .title-bar { background-color: #2B2930; }
+impl NotifyWindow {
+    fn new(id: usize, title: String, source: String, dark: bool, timeout_secs: u64) -> Self {
+        Self {
+            id,
+            dark,
+            title: title.into(),
+            source: source.into(),
+            dismiss_at: (timeout_secs > 0)
+                .then(|| Instant::now() + Duration::from_secs(timeout_secs)),
+        }
+    }
 
-.light .title-bar label { color: #1C1B20; }
-.dark .title-bar label { color: #E6E0E9; }
+    fn markdown_style(&self) -> MarkdownStyle {
+        if self.dark {
+            MarkdownStyle::default()
+        } else {
+            MarkdownStyle {
+                text_color: rgb(0x1C1B20).into(),
+                heading_color: rgb(0x1C1B20).into(),
+                link_color: rgb(0x6750A4).into(),
+                tag_color: rgb(0x6750A4).into(),
+                code_color: rgb(0x1C1B20).into(),
+                code_bg: rgb(0xF3EDF7).into(),
+                muted_color: rgb(0x49454F).into(),
+                rule_color: rgb(0xC7C0D0).into(),
+                ..MarkdownStyle::default()
+            }
+        }
+    }
+}
 
-button.close-btn {
-    border: none;
-    font-size: 15px;
-    font-weight: normal;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 0;
-    border-radius: 14px;
-}
-.light button.close-btn {
-    background: rgba(0,0,0,0.04);
-    color: #49454F;
-}
-.dark button.close-btn {
-    background: rgba(255,255,255,0.04);
-    color: #CAC4D0;
-}
-.light button.close-btn:hover { background: rgba(0,0,0,0.08); }
-.dark button.close-btn:hover { background: rgba(255,255,255,0.08); }
+impl Render for NotifyWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = self.dark;
+        let bg = if dark { rgb(0x1C1B20) } else { rgb(0xFFFBFF) };
+        let bar_bg = if dark { rgb(0x2B2930) } else { rgb(0xF3EDF7) };
+        let fg = if dark { rgb(0xE6E0E9) } else { rgb(0x1C1B20) };
+        let btn_bg = if dark { rgba(0xFFFFFF0F) } else { rgba(0x0000000D) };
 
-button.theme-btn {
-    border: none;
-    font-size: 14px;
-    font-weight: normal;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 0;
-    border-radius: 14px;
-    margin-right: 4px;
-}
-.light button.theme-btn {
-    background: rgba(0,0,0,0.04);
-    color: #49454F;
-}
-.dark button.theme-btn {
-    background: rgba(255,255,255,0.04);
-    color: #CAC4D0;
-}
-.light button.theme-btn:hover { background: rgba(0,0,0,0.08); }
-.dark button.theme-btn:hover { background: rgba(255,255,255,0.08); }
+        let icon_btn = |label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.0))
+                .rounded_full()
+                .bg(btn_bg)
+                .text_size(px(14.0))
+                .text_color(fg)
+                .child(label)
+        };
 
-.light .content-area { background-color: #FFFBFF; }
-.dark .content-area { background-color: #1C1B20; }
+        let root = div()
+            .id("root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded(px(16.0))
+            .border_1()
+            .border_color(if dark { rgb(0x49454F) } else { rgb(0xC7C0D0) })
+            .overflow_hidden()
+            .bg(bg)
+            // ===== 标题栏 =====
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .rounded_t(px(15.0))
+                    .bg(bar_bg)
+                    .child(div().text_color(rgb(0x6750A4)).child("●"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(fg)
+                            .child(self.title.clone()),
+                    )
+                    .child(
+                        icon_btn(if dark { "☀" } else { "☾" })
+                            .id("theme-toggle")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dark = !this.dark;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_btn("✕")
+                            .id("close-btn")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _, window, _| {
+                                window.remove_window();
+                            })),
+                    ),
+            )
+            // ===== 内容区 =====
+            .child(
+                div()
+                    .id("content")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .py_3()
+                    .child(
+                        MarkdownView::new(format!("notify-{}", self.id), self.source.clone())
+                            .style(self.markdown_style())
+                            .on_highlight(highlight::highlighter(dark)),
+                    ),
+            );
 
-.resize-grip { font-size: 12px; }
-.light .resize-grip { color: #C7C0D0; }
-.dark .resize-grip { color: #49454F; }
-.light .resize-grip:hover {
-    background: rgba(0,0,0,0.04);
-    color: #49454F;
-}
-.dark .resize-grip:hover {
-    background: rgba(255,255,255,0.04);
-    color: #CAC4D0;
-}
-    "#;
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(css.as_bytes()).unwrap();
-    let screen = gdk::Screen::default().unwrap();
-    gtk::StyleContext::add_provider_for_screen(&screen, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        root
+    }
 }

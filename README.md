@@ -30,14 +30,12 @@
 
 | 特性 | 说明 |
 |------|------|
-| **Markdown 渲染** | 标题、列表、引用、表格、代码块、脚注、删除线、任务列表 |
-| **语法高亮** | syntect 引擎 + InspiredGitHub 主题，覆盖数百种语言 |
-| **Material Design 3** | Light/Dark 双主题，CSS 变量体系，M3 Type Scale |
-| **自动高度** | 根据内容智能计算窗口高度（120px ~ 700px） |
-| **自动消失** | 默认 8 秒关闭，鼠标悬停暂停计时 |
-| **可拖拽** | 标题栏拖拽移动，右下角缩放 |
-| **无白屏** | `show_all()` 延迟到 WebView 渲染完成后调用 |
-| **主题切换** | 标题栏 ☀/☾ 按钮实时切换，同步 GTK 和 WebView |
+| **Markdown 渲染** | zorite-markdown 原生渲染：标题、列表、引用、表格、代码块、任务列表、GitHub alerts |
+| **语法高亮** | syntect 引擎，light/dark 双主题，覆盖数百种语言 |
+| **Material Design 3** | Light/Dark 双主题，16px 圆角 + 1px 描边 |
+| **自动高度** | 根据内容估算窗口高度（120px ~ 700px） |
+| **自动消失** | 默认 8 秒关闭（`--timeout=0` 关闭该行为） |
+| **主题切换** | 标题栏 ☀/☾ 按钮实时切换 |
 
 ## 构建
 
@@ -45,14 +43,18 @@
 
 ```bash
 # Arch Linux
-sudo pacman -S rust gtk3 webkit2gtk-4.1 oniguruma
+sudo pacman -S rust wayland libxkbcommon libxcb fontconfig vulkan-icd-loader
 
 # Ubuntu / Debian
-sudo apt install rustc cargo libgtk-3-dev libwebkit2gtk-4.1-dev libonig-dev
+sudo apt install build-essential pkg-config libfontconfig-dev \
+  libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
 
 # Fedora
-sudo dnf install rust cargo gtk3-devel webkit2gtk4.1-devel oniguruma-devel
+sudo dnf install gcc pkgconf-pkg-config fontconfig-devel \
+  wayland-devel libxkbcommon-devel libxcb-devel libxkbcommon-x11-devel vulkan-loader
 ```
+
+> 需要 Rust ≥ 1.100（gpui-pre 0.3.16 的要求）。
 
 ### 编译
 
@@ -170,7 +172,7 @@ journalctl --user -u notify -f
 
 ### 系统服务（开机自启，无需登录）
 
-> ⚠️ GTK 应用需要用户 session 的 DISPLAY 和 D-Bus 环境。系统服务默认以 root 运行、无这些变量，**必须**按下面配置：
+> ⚠️ gpui 应用需要用户 session 的显示服务器环境（Wayland 或 X11）。系统服务默认以 root 运行、无这些变量，**必须**按下面配置：
 
 ```bash
 sudo tee /etc/systemd/system/notify.service > /dev/null << 'EOF'
@@ -195,7 +197,7 @@ EOF
 
 > **关键配置说明：**
 > - `User=ycd` — **必须**指定普通用户名，否则以 root 运行无法访问用户 session
-> - `After=user@1000.service` + `Requires=user@1000.service` — 等待用户 session 完全就绪（含 D-Bus），避免 GTK 初始化失败
+> - `After=user@1000.service` + `Requires=user@1000.service` — 等待用户 session 完全就绪，避免显示服务器初始化失败
 > - `DISPLAY=:0` — X11 显示变量；Wayland 改 `WAYLAND_DISPLAY=wayland-0`
 > - `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus` — 硬编码 UID（`1000` 替换为你机器的实际值），不能用 `%U`（系统服务中会解析为 0）
 >
@@ -210,31 +212,29 @@ EOF
 
 | 层 | 技术 |
 |---|---|
-| 窗口框架 | GTK3 — 无边框、置顶、通知类型窗口 |
-| 内容渲染 | WebKit2GTK 4.1 — 完整 CSS 支持 |
-| Markdown 解析 | pulldown-cmark 0.12 — CommonMark 兼容 |
-| 语法高亮 | syntect 5 + InspiredGitHub 主题 |
+| 窗口框架 | gpui 0.3（gpui-pre 家族）— LayerShell overlay 通知窗口、圆角透明背景 |
+| 内容渲染 | zorite-markdown 0.10 — 原生 gpui 元素渲染（无 WebView） |
+| Markdown 解析 | zorite-markdown 内置（CommonMark + GFM 扩展） |
+| 语法高亮 | syntect 5 → `on_highlight` 回调 |
 | HTTP 服务 | tiny_http 0.12 |
 | 设计语言 | Material Design 3 Light / Dark |
-| 进程通信 | mpsc 通道（HTTP 线程 → GTK 主线程） |
+| 进程通信 | mpsc 通道（HTTP 线程 → gpui 主循环） |
 
 ## 架构
 
 ```
 ┌──────────────────┐     HTTP      ┌──────────────────────────────┐
 │  任意客户端       │ ──────────►   │  HTTP 线程                    │
-│  curl / CI / 脚本 │               │  tiny_http → pulldown-cmark  │
-└──────────────────┘               │  → syntect 高亮 → HTML       │
-                                    └────────────┬─────────────────┘
+│  curl / CI / 脚本 │               │  tiny_http → 标题/高度估算    │
+└──────────────────┘               └────────────┬─────────────────┘
                                                   │ mpsc::channel
                                     ┌────────────▼─────────────────┐
-                                    │  GTK 主线程                    │
+                                    │  gpui 主循环                  │
                                     │  ┌────────────────────────┐   │
-                                    │  │  GTK 窗口（通知类型）     │   │
+                                    │  │ LayerShell 窗口(overlay) │   │
                                     │  │  ├ 标题栏（主题/关闭）    │   │
-                                    │  │  ├ Overlay              │   │
-                                    │  │  │  ├ WebView          │   │
-                                    │  │  │  └ 缩放把手          │   │
+                                    │  │  ├ MarkdownView        │   │
+                                    │  │  │  (zorite-markdown)  │   │
                                     │  │  └ 自动消失计时器        │   │
                                     │  └────────────────────────┘   │
                                     └──────────────────────────────┘

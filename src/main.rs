@@ -1,4 +1,5 @@
-mod markdown;
+mod estimate;
+mod highlight;
 mod server;
 mod window;
 
@@ -10,7 +11,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("notify — 悬浮通知弹窗");
+        println!("notify — 悬浮通知弹窗（gpui + zorite-markdown）");
         println!();
         println!("用法:");
         println!("  notify [OPTIONS]");
@@ -19,7 +20,7 @@ fn main() {
         println!("选项:");
         println!("  -p, --port=<PORT>       HTTP 服务端口（默认 8080）");
         println!("  -t, --timeout=<SEC>     自动关闭秒数，0 为不关闭（默认 8）");
-        println!("  --theme=<auto|light|dark>  主题模式（默认 auto）");
+        println!("  --theme=<auto|light|dark>  主题模式（默认 auto，等同 light）");
         println!("  -h, --help              显示此帮助");
         println!();
         println!("示例:");

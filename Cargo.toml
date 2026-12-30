@@ -1,14 +1,21 @@
 [package]
 name = "notify"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-gtk = { version = "0.18", features = ["v3_24"] }
-webkit2gtk = { version = "2.0", features = ["v2_40"] }
-javascriptcore-rs = "1.1"
+# GUI：gpui-pre 家族（zorite-markdown 绑定同血统，不可混用官方 gpui）
+gpui = { package = "gpui-pre", version = "0.3" }
+gpui_platform = { package = "gpui-pre-platform", version = "0.3", features = ["wayland", "x11"] }
+zorite-markdown = "0.10"
+# 语法高亮（on_highlight 回调）
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+# HTTP API
 tiny_http = "0.12"
-pulldown-cmark = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "html", "regex-onig"] }
+
+[profile.release]
+strip = true        # 去掉符号表
+lto = "thin"        # 链接时优化，减小体积
+codegen-units = 1   # 单编译单元，更优的优化与体积
