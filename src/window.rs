@@ -34,7 +34,11 @@ const TITLE_BAR_H: f32 = 44.0;
 
 /// 启动 gpui 应用并轮询通知通道
 pub fn run(rx: Receiver<Notification>, timeout_secs: u64, theme: Theme) {
-    application().run(move |cx: &mut App| {
+    // Explicit：仅 App::quit 才退出。默认的 LastWindowClosed 会在
+    // 最后一条通知关闭时把整个守护进程（含 HTTP 服务）带走
+    application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
         cx.spawn(async move |cx| {
             loop {
                 match rx.try_recv() {
