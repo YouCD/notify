@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
-use zorite_markdown::{MarkdownStyle, MarkdownView};
+use zorite_markdown::{Labels, MarkdownStyle, MarkdownView};
 
 use crate::highlight;
 
@@ -193,6 +193,7 @@ impl Render for NotifyWindow {
         let bar_bg = if dark { rgb(0x2B2930) } else { rgb(0xF3EDF7) };
         let fg = if dark { rgb(0xE6E0E9) } else { rgb(0x1C1B20) };
         let btn_bg = if dark { rgba(0xFFFFFF0F) } else { rgba(0x0000000D) };
+        let btn_hover = if dark { rgba(0xFFFFFF1F) } else { rgba(0x0000001A) };
 
         let icon_btn = |label: &'static str| {
             div()
@@ -236,6 +237,27 @@ impl Render for NotifyWindow {
                             .child(self.title.clone()),
                     )
                     .child(
+                        // 复制全文（markdown 源）
+                        div()
+                            .id("copy-btn")
+                            .flex()
+                            .items_center()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(btn_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(btn_hover))
+                            .text_size(px(12.0))
+                            .text_color(fg)
+                            .child("复制")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    this.source.to_string(),
+                                ));
+                            })),
+                    )
+                    .child(
                         icon_btn(if dark { "☀" } else { "☾" })
                             .id("theme-toggle")
                             .cursor_pointer()
@@ -264,6 +286,7 @@ impl Render for NotifyWindow {
                     .child(
                         MarkdownView::new(format!("notify-{}", self.id), self.source.clone())
                             .style(self.markdown_style())
+                            .set_labels(Labels { code_copy: "复制".into() })
                             .on_highlight(highlight::highlighter(dark)),
                     ),
             );
